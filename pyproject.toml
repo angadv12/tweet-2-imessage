@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "tweet2imessage"
+version = "0.1.0"
+description = "Forward tweets from any public X account to iMessage contacts and groupchats"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = [
+    "tweepy>=4.14",
+    "snscrape>=0.7",
+    "typer>=0.9",
+    "InquirerPy>=0.3",
+    "rich>=13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-mock>=3.0",
+]
+
+[project.scripts]
+tweet2imessage = "tweet2imessage.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
