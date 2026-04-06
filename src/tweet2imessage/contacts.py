@@ -8,6 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
 from tweet2imessage.config import MACOS_EPOCH_OFFSET, MESSAGES_DB_PATH
 
@@ -158,7 +159,9 @@ def check_contacts_access() -> tuple[bool, str]:
         return False, str(exc)
 
 
-def get_imessage_contacts() -> list[Contact]:
+def get_imessage_contacts(
+    progress_callback: Callable[[int, int], None] | None = None,
+) -> list[Contact]:
     """Return iMessage contacts sorted by most-recent message first.
 
     Queries ``~/Library/Messages/chat.db``.  Returns an empty list and logs a
@@ -202,7 +205,8 @@ def get_imessage_contacts() -> list[Contact]:
         return []
 
     contacts: list[Contact] = []
-    for handle_id, last_ts, msg_count in rows:
+    total_rows = len(rows)
+    for index, (handle_id, last_ts, msg_count) in enumerate(rows, start=1):
         display_name = _get_contact_name(handle_id)
         contacts.append(
             Contact(
@@ -212,6 +216,8 @@ def get_imessage_contacts() -> list[Contact]:
                 message_count=msg_count,
             )
         )
+        if progress_callback is not None:
+            progress_callback(index, total_rows)
     return contacts
 
 

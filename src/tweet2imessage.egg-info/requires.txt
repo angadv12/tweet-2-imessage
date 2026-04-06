@@ -1,0 +1,9 @@
+tweepy>=4.14
+snscrape>=0.7
+typer>=0.9
+InquirerPy>=0.3
+rich>=13.0
+
+[dev]
+pytest>=7.0
+pytest-mock>=3.0

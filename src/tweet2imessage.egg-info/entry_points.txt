@@ -1,0 +1,2 @@
+[console_scripts]
+tweet2imessage = tweet2imessage.cli:app

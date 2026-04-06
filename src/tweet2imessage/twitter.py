@@ -12,10 +12,13 @@ import http.server
 import json
 import logging
 import queue
+import socket
+import sys
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol
+from urllib.parse import urlparse
 
 from tweet2imessage.config import (
     BACKEND_IFTTT,
@@ -27,6 +30,36 @@ from tweet2imessage.config import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _ThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """HTTP server with address reuse enabled."""
+
+    allow_reuse_address = True
+
+
+class _DualStackThreadingHTTPServer(_ThreadingHTTPServer):
+    """Prefer IPv6 while also accepting IPv4-mapped connections when possible."""
+
+    address_family = socket.AF_INET6
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "IPV6_V6ONLY"):
+            try:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                pass
+        super().server_bind()
+
+
+def _snscrape_import_error(exc: Exception) -> RuntimeError:
+    message = (
+        "snscrape could not be imported. "
+        "The current snscrape release is not compatible with this Python runtime. "
+        f"Running Python {sys.version_info.major}.{sys.version_info.minor}. "
+        "Use Python 3.11-3.13 for the snscrape backend, or switch to the tweepy/ifttt backend."
+    )
+    raise RuntimeError(message) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -95,8 +128,33 @@ def _relative_time(dt: datetime) -> str:
 
 def format_tweet_message(tweet: Tweet) -> str:
     """Format a tweet for iMessage sending."""
-    rel = _relative_time(tweet.created_at)
-    return f"{tweet.text}\n\n— @{tweet.author}, {rel}\n{tweet.url}"
+    return tweet.url
+
+
+def _extract_tweet_id_from_url(tweet_url: str) -> str:
+    """Extract the numeric tweet ID from an X/Twitter status URL."""
+    if not tweet_url:
+        return ""
+
+    path_parts = [part for part in urlparse(tweet_url).path.split("/") if part]
+    for index, part in enumerate(path_parts):
+        if part != "status" or index + 1 >= len(path_parts):
+            continue
+        tweet_id = path_parts[index + 1].strip()
+        if tweet_id.isdigit():
+            return tweet_id
+    return ""
+
+
+def _extract_username_from_url(tweet_url: str) -> str:
+    """Extract the username from an X/Twitter status URL."""
+    if not tweet_url:
+        return ""
+
+    path_parts = [part for part in urlparse(tweet_url).path.split("/") if part]
+    if len(path_parts) >= 3 and path_parts[1] == "status":
+        return path_parts[0].lstrip("@")
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -114,10 +172,12 @@ class SnscrapeFetcher:
     ) -> list[Tweet]:
         try:
             import snscrape.modules.twitter as sntwitter
-        except ImportError:
-            raise ImportError(
+        except ImportError as exc:
+            raise RuntimeError(
                 "snscrape is not installed. Install it with: pip install snscrape"
-            )
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            _snscrape_import_error(exc)
 
         scraper = sntwitter.TwitterUserScraper(username)
         tweets: list[Tweet] = []
@@ -163,6 +223,14 @@ class SnscrapeFetcher:
         except ImportError:
             logger.error(
                 "snscrape is not installed. Install it with: pip install snscrape"
+            )
+            return False
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "snscrape import failed: %s. Python %d.%d is likely unsupported by the installed snscrape version.",
+                exc,
+                sys.version_info.major,
+                sys.version_info.minor,
             )
             return False
 
@@ -341,10 +409,28 @@ class _WebhookHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{"error": "invalid JSON"}')
             return
 
-        tweet_id = str(data.get("tweet_id", ""))
+        link_to_tweet = str(
+            data.get("link_to_tweet")
+            or data.get("tweet_url")
+            or ""
+        ).strip()
+        tweet_id = str(data.get("tweet_id", "")).strip()
         tweet_text = str(data.get("tweet_text", ""))
-        username = str(data.get("username", ""))
+        username = str(data.get("username", "")).strip().lstrip("@")
         created_at_str = str(data.get("created_at", ""))
+        if not tweet_id:
+            tweet_id = _extract_tweet_id_from_url(link_to_tweet)
+        if not username:
+            username = _extract_username_from_url(link_to_tweet)
+
+        if not tweet_id.isdigit() or not username:
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"error": "username and either tweet_id or link_to_tweet are required"}'
+            )
+            return
 
         try:
             created_at = datetime.fromisoformat(created_at_str)
@@ -354,7 +440,7 @@ class _WebhookHandler(http.server.BaseHTTPRequestHandler):
             created_at = datetime.now(tz=timezone.utc)
 
         is_reply = tweet_text.startswith("@")
-        tweet_url = f"https://x.com/{username}/status/{tweet_id}"
+        tweet_url = link_to_tweet or f"https://x.com/{username}/status/{tweet_id}"
 
         tweet = Tweet(
             id=tweet_id,
@@ -399,7 +485,7 @@ class IFTTTWebhookFetcher:
         BoundHandler.tweet_queue = tweet_queue  # type: ignore[attr-defined]
 
         try:
-            server = http.server.HTTPServer(("", self._port), BoundHandler)
+            server = self._create_http_server(BoundHandler)
             server.tweet_queue = self._queue  # type: ignore[attr-defined]
         except OSError as exc:
             logger.error(
@@ -412,6 +498,27 @@ class IFTTTWebhookFetcher:
         thread.start()
         self._started = True
         logger.info("IFTTT webhook server listening on port %d", self._port)
+
+    def _create_http_server(
+        self,
+        handler_cls: type[http.server.BaseHTTPRequestHandler],
+    ) -> http.server.HTTPServer:
+        errors: list[OSError] = []
+        if socket.has_ipv6:
+            try:
+                return _DualStackThreadingHTTPServer(("::", self._port), handler_cls)
+            except OSError as exc:
+                errors.append(exc)
+
+        try:
+            return _ThreadingHTTPServer(("0.0.0.0", self._port), handler_cls)
+        except OSError as exc:
+            errors.append(exc)
+            if len(errors) == 1:
+                raise
+            raise OSError(
+                f"IPv6 bind failed: {errors[0]}; IPv4 bind failed: {errors[-1]}"
+            ) from exc
 
     def get_new_tweets(
         self,

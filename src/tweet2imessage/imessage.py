@@ -89,7 +89,12 @@ def check_imessage_available() -> tuple[bool, str]:
         searched = ", ".join(str(p) for p in _MESSAGES_APP_PATHS)
         return False, f"Messages.app not found at: {searched}"
 
-    probe_script = 'tell application "Messages" to get name of every service'
+    probe_script = (
+        'tell application "Messages"\n'
+        "    set targetService to 1st service whose service type = iMessage\n"
+        "    get id of targetService\n"
+        "end tell"
+    )
     success, stderr = _run_applescript(probe_script)
     if not success:
         return False, f"AppleScript probe failed: {stderr}"
@@ -202,9 +207,13 @@ def send_to_named_group(group_name: str, message: str) -> bool:
 
     script = (
         'tell application "Messages"\n'
-        f'    set theChats to every text chat whose name is "{escaped_group}"\n'
+        f'    set theChats to every chat whose name is "{escaped_group}"\n'
         "    if (count of theChats) > 0 then\n"
-        f'        send "{escaped_message}" to item 1 of theChats\n'
+        "        set targetChat to item 1 of theChats\n"
+        f'        send "{escaped_message}" to targetChat\n'
+        "        return \"sent\"\n"
+        "    else\n"
+        "        error \"named group not found\"\n"
         "    end if\n"
         "end tell"
     )
